@@ -2041,12 +2041,15 @@ function skipObjIndiv() {
   document.getElementById('obj-indiv-zone').style.display = 'none';
 }
 
+const MSG_POS_INVALIDE = 'Le fichier Positionnement charge ne contient aucun magasin : chargez le Positionnement mensuel du magasin (pas la version par vendeur), puis recommencez. Rien ne sera envoye tant que ce fichier n est pas le bon.'
+
 function checkReady() {
   const allLoaded = ['pos','stats_opt','stats_audio','ca_audio','pm1'].every(k => state.raw[k])
   document.getElementById('btn-generate').disabled = !allLoaded
   if (allLoaded) {
     setStatus('5 fichiers chargés — cliquez pour configurer et générer', 'ok')
     autoDetectMagasin()
+    if (state.posInvalide) setStatus(MSG_POS_INVALIDE, 'err')
     autoDetectJours() // après autoDetectMagasin : le code magasin sert à la règle Alsace-Moselle
   }
 }
@@ -2063,6 +2066,10 @@ function autoDetectMagasin() {
         .map(r => [cap(String(r['Libelle Magasin']).trim()), String(r['Nom Magasin'] || '').trim()])
     )]
     const noms = paires.map(([nom]) => nom)
+    // 15/12 : fichier "Positionnement" sans aucune ligne magasin (ex. version par vendeur
+    // chargée à la place du Positionnement mensuel du magasin) -> ni nom ni code, rapport
+    // en NaN%, envoi en base sous "Optical Center" sans code. On le signale et on bloque.
+    state.posInvalide = noms.length === 0
     const champ = document.getElementById('nom-magasin')
     const select = document.getElementById('choix-magasin')
     state.magasinsDetectes = paires
@@ -2168,7 +2175,10 @@ function onChoixMagasin() {
 function updateCodeMagasinHint() {
   const hintEl = document.getElementById('code-magasin-hint')
   if (!hintEl) return
-  if (state.codeMagasinDetecte && state.magasinChoisi) {
+  if (state.posInvalide) {
+    hintEl.textContent = MSG_POS_INVALIDE
+    hintEl.style.color = '#E2231A'
+  } else if (state.codeMagasinDetecte && state.magasinChoisi) {
     hintEl.textContent = `Code magasin : ${state.codeMagasinDetecte} — seul ce magasin est pris en compte (stats, dashboards, mails)`
     hintEl.style.color = '#888780'
   } else if (state.codeMagasinDetecte) {
@@ -2575,6 +2585,7 @@ function parseObjIndiv() {
 }
 
 function generateReport() {
+  if (state.posInvalide) { setStatus(MSG_POS_INVALIDE, 'err'); return }
   const optRaw = state.raw['stats_opt'] || ''
   const headers = (optRaw.split('\n')[2] || '').split(';')
   const _isNetworkMode = headers[0] === 'Code Magasin'
@@ -3248,7 +3259,7 @@ function norm(s) {
 //    cas où le poste ne recharge jamais spontanément l'index.html à jour.
 //    Si la version installée est obsolète, l'application devient inutilisable
 //    (écran de blocage plein écran, sans possibilité de le fermer).
-const APP_VERSION = '2026.11.10-2'; // à bumper avec SW_VERSION (sw.js) ET version.json à chaque déploiement
+const APP_VERSION = '2026.12.15-1'; // à bumper avec SW_VERSION (sw.js) ET version.json à chaque déploiement
 const VERSION_CHECK_INTERVAL_MS = 3 * 60 * 1000; // 3 minutes
 
 function checkForUpdate() {
