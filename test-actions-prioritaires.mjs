@@ -12,8 +12,8 @@ const base = (over = {}) => ({
   OBJ, OBJ_CA: 20, CUR: '€', PRIO: {}, MAX_PRIO: 9, TAUX: {}, isReseau: false, joursEcoules: 17, joursTotal: 22, joursRest: 5, seed: '2026-12|m',
   opts: [
     { nom: 'Marie Dupont', mat: '1001', ca: 11000, nb: 20, pm: 400, sop: 22, tc: 58, pack: 30, mdc: 50, luk: 5, pmpc: 70 },
-    { nom: 'Paul Martin', mat: '1002', ca: 14500, nb: 30, pm: 480, sop: 55, tc: 92, pack: 55, mdc: 70, luk: 15, pmpc: 85 },
-    { nom: 'Léa Bernard', mat: '1003', ca: 9000, nb: 19, pm: 380, sop: 30, tc: 90, pack: 40, mdc: 60, luk: 8, pmpc: 80 },
+    { nom: 'Paul Martin', mat: '1002', ca: 14500, nb: 30, pm: 480, sop: 55, tc: 97, pack: 55, mdc: 70, luk: 15, pmpc: 85 },
+    { nom: 'Léa Bernard', mat: '1003', ca: 9000, nb: 19, pm: 380, sop: 30, tc: 96, pack: 40, mdc: 60, luk: 8, pmpc: 80 },
     { nom: 'Karim Ali', mat: '1004', ca: 5000, nb: 8, pm: 520, sop: 35, tc: 80, pack: 50, mdc: 66, luk: 12, pmpc: 80 }],
   auds: [{ nom: 'Jo Audio', mat: '2001', proth: 6, ca: 9000, txc: 80, txe: 70, assur: 20, ta: 10, tva: 5, pm_aud: 2000, pm_app: 1100 }],
   magasins: [{ nom: 'Boulogne', pos: 92, obj: 60, ca: 40, raf: 4.0 }], anoms: [], taTot: 12, totCaAud: 9, totProth: 6, ...over });
@@ -69,4 +69,17 @@ r.focus.equipe.forEach(e => assert.ok(!/Marie|Léa|Karim/.test(e.texte), 'consig
 assert.ok(r.focus.entraide.length <= 3);
 r.focus.entraide.forEach(e => { if (e.pour) assert.notEqual(e.aidant, e.pour); });
 assert.equal(PEDLV_MOTEUR(base({ isReseau: true })).focus, null);
+// 9. TC du magasin sous l'objectif (cas Fresnes, 27/12) : carte magasin + Jade à 90 % n'« concrétise » plus « bien »
+const fr = base({ tcMag: 89, opts: [
+  { nom: 'Armelle Widar', mat: '1', ca: 13200, nb: 31, pm: 449, sop: 32, tc: 94, pack: 45, mdc: 77, luk: 20, pmpc: 106 },
+  { nom: 'Julien Tarrero', mat: '2', ca: 12800, nb: 30, pm: 377, sop: 17, tc: 100, pack: 37, mdc: 75, luk: 19, pmpc: 104 },
+  { nom: 'Jade Ecormier', mat: '3', ca: 7000, nb: 19, pm: 338, sop: 32, tc: 90, pack: 42, mdc: 72, luk: 13, pmpc: 110 },
+  { nom: 'Emma Baroukh', mat: '4', ca: 6000, nb: 6, pm: 486, sop: 83, tc: 86, pack: 83, mdc: 74, luk: 26, pmpc: 179 }] });
+r = PEDLV_MOTEUR(fr);
+const ctc = r.cards.find(c => c.tag === 'mag_tc');
+assert.ok(ctc, 'carte TC magasin'); assert.equal(ctc.p, 1);   // 6 pts sous l'objectif : priorité 1
+assert.match(ctc.titre, /^Taux de concrétisation 89% \(obj\. 95%\) — ≈ .* de ventes perdues/);
+assert.ok(ctc.detail.length <= 340, 'détail TC trop long ' + ctc.detail.length);
+assert.ok(!r.cards.some(c => /concrétise bien/.test(c.detail)), 'plus de « concrétise bien » à 90 %');
+assert.equal(PEDLV_MOTEUR(base({ tcMag: 94 })).cards.some(c => c.tag === 'mag_tc'), false);
 console.log('moteur actions prioritaires : OK');

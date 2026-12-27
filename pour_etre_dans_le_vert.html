@@ -3320,7 +3320,7 @@ function norm(s) {
 //    cas où le poste ne recharge jamais spontanément l'index.html à jour.
 //    Si la version installée est obsolète, l'application devient inutilisable
 //    (écran de blocage plein écran, sans possibilité de le fermer).
-const APP_VERSION = '2026.12.27-4'; // à bumper avec SW_VERSION (sw.js) ET version.json à chaque déploiement
+const APP_VERSION = '2026.12.27-5'; // à bumper avec SW_VERSION (sw.js) ET version.json à chaque déploiement
 const VERSION_CHECK_INTERVAL_MS = 3 * 60 * 1000; // 3 minutes
 
 function checkForUpdate() {
@@ -3513,7 +3513,7 @@ function PEDLV_MOTEUR(c) {
   function poids(k) { var p = PRIO[k]; return p === 1 ? 1.25 : p === 3 ? 0.75 : 1; }
   // objectif propre à la personne (présence partielle) pour le volume, sinon objectif commun
   function objR(k, r) { return k === 'nb' ? Math.max(1, Math.round(OBJ.nb * tPres(r))) : LEV[k].obj; }
-  function faible(k, r) { var L = LEV[k], o = objR(k, r); return o > 0 && L.valide(r) && L.get(r) < o * (k === 'nb' ? 0.75 : 0.85); }
+  function faible(k, r) { var L = LEV[k], o = objR(k, r); return o > 0 && L.valide(r) && L.get(r) < o * (k === 'nb' ? 0.75 : k === 'tc' ? 0.98 : 0.85); }   // TC : objectif proche de 100 %, chaque point perdu est une vente perdue
 
   // ── Tendance (étape 2) ──────────────────────────────────────────────────────
   var CHAMP_HISTO = { tc: 'tc', pm: 'pm', sop: 'sop', mdc: 'mdc', pack: 'pack', pmpc: 'pmpc', luk: 'luk' };
@@ -3620,12 +3620,13 @@ function PEDLV_MOTEUR(c) {
   function diagnostic(r) {
     var t = tPres(r), nbObj = Math.max(1, OBJ.nb * t);
     var ratioNb = r.nb / nbObj;
-    var tcOk = r.tc >= OBJ.tc * 0.9, tcBas = r.tc > 0 && r.tc < OBJ.tc * 0.85;
+    var tcOk = r.tc >= OBJ.tc * 0.97, tcBas = r.tc > 0 && r.tc < OBJ.tc * 0.85, tcMoy = !tcOk && !tcBas && r.tc > 0;
     var pmBas = r.pm > 0 && r.pm < OBJ.pm * 0.85;
     var sopBas = r.sop < OBJ.sop * 0.7, mdcBas = r.mdc < OBJ.mdc * 0.85, packBas = r.pack < OBJ.pack * 0.7;
     if (reseau) ratioNb = 1;
     if (joursRestOk() && ratioNb < 0.75 && tcOk) return 'concrétise bien mais voit peu de clients (flux)';
     if (joursRestOk() && ratioNb < 0.75 && tcBas) return 'peu de clients ET devis mal transformés';
+    if (joursRestOk() && ratioNb < 0.75 && tcMoy) return 'peu de clients ET concrétisation à consolider (' + arr(OBJ.tc - r.tc) + ' pts sous l\'objectif)';
     if (ratioNb >= 0.9 && pmBas && (mdcBas || packBas)) return 'volume correct, montée en gamme trop tardive';
     if (ratioNb >= 0.9 && pmBas) return 'volume correct, panier bas (remises ? verres ?)';
     if (tcOk && pmBas) return 'vend facilement mais sur des paniers bas';
@@ -3651,6 +3652,20 @@ function PEDLV_MOTEUR(c) {
   magasins.filter(function (m) { return m.pos < 85; }).sort(function (a, b) { return a.pos - b.pos; }).forEach(function (m) {
     add(1, m.nom + ' — ' + f1(m.pos) + '% de l\'objectif projeté (' + m.obj + 'k' + CUR + ')', 'Reste à faire : ' + f1(m.raf) + 'k' + CUR + ' par jour sur ' + (jR <= 0 ? 'le dernier jour' : jR + ' jours') + '. Concentrer l\'énergie sur les devis déjà chiffrés et les ventes à fort panier.', 'magretard' + m.nom, 1e9 - 10 - m.pos);
   });
+
+  // ── 1 bis. TAUX DE CONCRÉTISATION DU MAGASIN (levier qui rapporte le plus) ────
+  // Chaque point de TC manquant est une vente perdue : carte magasin dès 2 points sous l'objectif.
+  var tcMag = c.tcMag > 0 ? c.tcMag : 0;
+  if (!reseau && tcMag > 0 && OBJ.tc && tcMag < OBJ.tc - 2 && opts.length) {
+    var nbTot = opts.reduce(function (s, r) { return s + Math.max(0, r.nb) * proj; }, 0);
+    var perdu = nbTot * (Math.min(OBJ.tc, 100) / tcMag - 1) * moyPm * VAL.capture;
+    var basTc = opts.filter(function (r) { return r.nb > 0 && r.tc > 0 && r.tc < OBJ.tc * 0.98; }).sort(function (a, b) { return a.tc - b.tc; }).slice(0, 3);
+    var refTc = meilleur('tc', null);
+    var tagTc = 'mag_tc';
+    add(OBJ.tc - tcMag >= 5 ? 1 : 2, 'Taux de concrétisation ' + arr(tcMag) + '% (obj. ' + OBJ.tc + '%) — ≈ ' + eur(perdu) + ' de ventes perdues',
+      'Le magasin transforme ' + arr(tcMag) + '% de ses devis pour ' + OBJ.tc + '% attendus : ' + arr(OBJ.tc - tcMag) + ' pts, soit ≈ ' + eur(perdu) + ' sur la fin de mois' + (basTc.length ? ' (' + basTc.map(function (r) { return prenom(r.nom) + ' ' + arr(r.tc) + '%'; }).join(', ') + ')' : '') + '. ▶ ' + conseil('tc', 'standard', refTc && refTc.nom, refTc && LEV.tc.get(refTc), tagTc),
+      tagTc, 5e8, { leviers: ['tc'], noms: basTc.map(function (r) { return r.nom; }), enjeu: perdu });
+  }
 
   // ── 2. ANALYSE PAR LEVIER ET PAR PERSONNE (optique) ─────────────────────────
   var parLevier = {};   // k → liste des {r, enjeu, t}
@@ -5126,6 +5141,7 @@ const auds=window.__rapportData.auds;
 const magasins=window.__rapportData.magasins;
 const OBJ=${JSON.stringify(OBJ)};
 const joursRest=${d.joursRest};
+const TC_MAG=${Number(d.avgTc) > 0 ? Number(d.avgTc) : -1};
 const TA_TOT=${d.taTot !== null && d.taTot !== undefined ? d.taTot : -1};
 const MAX_PRIO=${d.max_prio || 9};
 
@@ -5465,7 +5481,7 @@ if (RAPPORT_LANG === 'fr' && typeof PEDLV_MOTEUR === 'function') {
   try {
     const _res = PEDLV_MOTEUR({ OBJ:OBJ, OBJ_CA:OBJ_CA, CUR:CUR, PRIO:PRIO, MAX_PRIO:MAX_PRIO, TAUX:TAUX, isReseau:IS_RESEAU,
       joursEcoules:JOURS_ECOULES, joursTotal:JOURS_TOTAL, joursRest:joursRest, opts:optsOpt, auds:auds, magasins:magasins, anoms:anoms,
-      taTot:TA_TOT, totCaAud:TOT_CA_AUD, totProth:TOT_PROTH, valeurs:_M.valeurs, histo:_M.histo, prevSnap:_M.prevSnap, seed:_M.seed, periode:_M.periode });
+      taTot:TA_TOT, tcMag:TC_MAG, totCaAud:TOT_CA_AUD, totProth:TOT_PROTH, valeurs:_M.valeurs, histo:_M.histo, prevSnap:_M.prevSnap, seed:_M.seed, periode:_M.periode });
     if (_res && _res.cards) { prios.length = 0; _res.cards.forEach(function(c){ prios.push(c); }); _moteur = _res; try { window.__pedlvFocus = _res.focus || null; } catch(e) {} }
   } catch(e) { console.warn('Moteur actions : repli sur le calcul historique', e); }
 }
