@@ -3015,6 +3015,15 @@ function generateReport() {
           titre: (c.querySelector('.pcard-title')?.textContent || '').trim(),
           detail: (c.querySelector('.pcard-detail')?.textContent || '').trim(),
         }))
+        // Focus du jour (Lancement de journée de Suivi managers) — jamais bloquant.
+        try {
+          const foc = reportWin.__pedlvFocus
+          if (foc) fetch(RELAY + '/focus-jour', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-Store-Token': STORE_TOKEN },
+            body: JSON.stringify({ magasin: nomMagasin, codeMagasin: codeMagasin || null, periode: moisLabel, dateExtraction: dateLabel, focus: foc })
+          }).catch(e => console.warn('focus-jour échoué:', e))
+        } catch (e) {}
         fetch(RELAY + '/store-stats', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'X-Store-Token': STORE_TOKEN },
@@ -3311,7 +3320,7 @@ function norm(s) {
 //    cas où le poste ne recharge jamais spontanément l'index.html à jour.
 //    Si la version installée est obsolète, l'application devient inutilisable
 //    (écran de blocage plein écran, sans possibilité de le fermer).
-const APP_VERSION = '2026.12.27-3'; // à bumper avec SW_VERSION (sw.js) ET version.json à chaque déploiement
+const APP_VERSION = '2026.12.27-4'; // à bumper avec SW_VERSION (sw.js) ET version.json à chaque déploiement
 const VERSION_CHECK_INTERVAL_MS = 3 * 60 * 1000; // 3 minutes
 
 function checkForUpdate() {
@@ -3810,7 +3819,61 @@ function PEDLV_MOTEUR(c) {
     });
   }
 
-  return { cards: gardees, snapshot: snap, bilan: bilan, hors: cartes.slice(MAXP) };
+  // ── 8. FOCUS DU JOUR (pour le Lancement de journée de Suivi managers) ───────
+  // Mode magasin uniquement. Les actions individuelles citent le prénom (+ initiale si homonyme).
+  var focus = null;
+  if (!reseau && opts.length) {
+    var CONSIGNE = {
+      tc: 'Relancer chaque devis non transformé avant la fermeture.',
+      pm: 'Présenter la gamme haute en premier sur chaque vente.',
+      sop: 'Annoncer la SOP dès le choix de la monture, avant le prix.',
+      mdc: 'Orienter d\'abord vers les MdC les plus rentables.',
+      luk: 'Faire découvrir LUKKAS à chaque client éligible.',
+      pack: 'Proposer le Pack Confort sur chaque vente.',
+      pmpc: 'Présenter le Pack Confort dans sa version la plus complète.',
+      nb: 'Accueillir chaque client avec une vraie proposition : personne ne repart sans devis.'
+    };
+    var fEq = CLES.filter(function (k) { return (parLevier[k] || []).length; }).map(function (k) {
+      var sc = parLevier[k].reduce(function (s, x) { return s + x.enjeu * poids(k) * coefTend(x.t); }, 0) * (systemique[k] ? 1.5 : 1);
+      return { k: k, sc: sc };
+    }).sort(function (a, b) { return b.sc - a.sc; }).slice(0, 3);
+    var equipe = fEq.map(function (e) {
+      var L = LEV[e.k], n = parLevier[e.k].length;
+      var chron = parLevier[e.k].filter(function (x) { return x.t && x.t.etat === 'chronique'; }).length;
+      return { k: e.k, levier: L.nom, texte: CONSIGNE[e.k] || ('Travailler ' + L.nom + ' aujourd\'hui.'),
+        contexte: n + '/' + opts.length + ' sous l\'objectif ' + fmtVal(e.k, L.obj) + (chron ? ' · plusieurs mois de suite' : ''),
+        systemique: !!systemique[e.k] };
+    });
+    // prénom, + initiale du nom si deux personnes de l'équipe ont le même prénom
+    function nomCourt(r) {
+      var p = prenom(r.nom), memes = opts.filter(function (o) { return prenom(o.nom) === p; });
+      var parts = String(r.nom).split(' ');
+      return memes.length > 1 && parts.length > 1 ? p + ' ' + parts[parts.length - 1].charAt(0) + '.' : p;
+    }
+    var aidesPar = {}, individuelles = [], entraide = [];
+    var enDifficulte = ordPers.slice(0, 3).map(function (o) { return o.nom; });
+    ordPers.slice(0, 3).forEach(function (o) {
+      var k = o.top[0].k, L = LEV[k], r = o.r;
+      individuelles.push({ k: k, levier: L.nom, pour: nomCourt(r),
+        texte: 'Point individuel de 10 min avec ' + nomCourt(r) + ' dans la journée sur « ' + L.nom + ' » (écart de ' + (L.unit === '%' ? f1(objR(k, r) - L.get(r)) + ' pt' : arr(objR(k, r) - L.get(r)) + (L.unit ? ' ' + L.unit : ' ventes')) + ' à l\'objectif).' });
+      var ref = meilleur(k, r);
+      if (ref && enDifficulte.indexOf(ref.nom) < 0 && (aidesPar[ref.nom] || (aidesPar[ref.nom] = [])).length < 2) {
+        aidesPar[ref.nom] = aidesPar[ref.nom] || [];
+        aidesPar[ref.nom].push(prenom(r.nom));
+        entraide.push({ k: k, levier: L.nom, aidant: prenom(ref.nom), aidantVal: fmtVal(k, L.get(ref)), pour: prenom(r.nom),
+          texte: prenom(ref.nom) + ' (' + fmtVal(k, L.get(ref)) + ' en ' + L.nom + ') partage sa méthode avec un collègue qui le souhaite : 10 min en binôme sur une vente réelle.' });
+      }
+    });
+    // levier d'équipe : l'astuce du meilleur, 2 min en lancement
+    if (equipe[0]) {
+      var rf = meilleur(equipe[0].k, null);
+      if (rf) entraide.unshift({ k: equipe[0].k, levier: LEV[equipe[0].k].nom, aidant: prenom(rf.nom), aidantVal: fmtVal(equipe[0].k, LEV[equipe[0].k].get(rf)), pour: '',
+        texte: prenom(rf.nom) + ' partage en 2 min son astuce sur « ' + LEV[equipe[0].k].nom + ' » devant toute l\'équipe.' });
+    }
+    if (equipe.length || individuelles.length) focus = { periode: c.periode || null, equipe: equipe, individuelles: individuelles, entraide: entraide.slice(0, 3) };
+  }
+
+  return { cards: gardees, snapshot: snap, bilan: bilan, hors: cartes.slice(MAXP), focus: focus };
 }
 // ==== MOTEUR ACTIONS PRIORITAIRES (fin) ====
 
@@ -5403,7 +5466,7 @@ if (RAPPORT_LANG === 'fr' && typeof PEDLV_MOTEUR === 'function') {
     const _res = PEDLV_MOTEUR({ OBJ:OBJ, OBJ_CA:OBJ_CA, CUR:CUR, PRIO:PRIO, MAX_PRIO:MAX_PRIO, TAUX:TAUX, isReseau:IS_RESEAU,
       joursEcoules:JOURS_ECOULES, joursTotal:JOURS_TOTAL, joursRest:joursRest, opts:optsOpt, auds:auds, magasins:magasins, anoms:anoms,
       taTot:TA_TOT, totCaAud:TOT_CA_AUD, totProth:TOT_PROTH, valeurs:_M.valeurs, histo:_M.histo, prevSnap:_M.prevSnap, seed:_M.seed, periode:_M.periode });
-    if (_res && _res.cards) { prios.length = 0; _res.cards.forEach(function(c){ prios.push(c); }); _moteur = _res; }
+    if (_res && _res.cards) { prios.length = 0; _res.cards.forEach(function(c){ prios.push(c); }); _moteur = _res; try { window.__pedlvFocus = _res.focus || null; } catch(e) {} }
   } catch(e) { console.warn('Moteur actions : repli sur le calcul historique', e); }
 }
 
