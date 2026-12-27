@@ -3311,7 +3311,7 @@ function norm(s) {
 //    cas où le poste ne recharge jamais spontanément l'index.html à jour.
 //    Si la version installée est obsolète, l'application devient inutilisable
 //    (écran de blocage plein écran, sans possibilité de le fermer).
-const APP_VERSION = '2026.12.27-2'; // à bumper avec SW_VERSION (sw.js) ET version.json à chaque déploiement
+const APP_VERSION = '2026.12.27-3'; // à bumper avec SW_VERSION (sw.js) ET version.json à chaque déploiement
 const VERSION_CHECK_INTERVAL_MS = 3 * 60 * 1000; // 3 minutes
 
 function checkForUpdate() {
@@ -3488,7 +3488,7 @@ function PEDLV_MOTEUR(c) {
             enjeu: function (r) { return r.sop < OBJ.sop ? nbFin(r) * (OBJ.sop - r.sop) / 100 * VAL.sop : 0; } },
     mdc:  { nom: 'MdC (rentabilité)', sansEuro: true, unit: '%', obj: OBJ.mdc, get: function (r) { return r.mdc; }, valide: function () { return true; },
             enjeu: function (r) { return r.mdc < OBJ.mdc ? nbFin(r) * (OBJ.mdc - r.mdc) / 100 * VAL.mdc : 0; } },
-    luk:  { nom: 'LUKKAS', unit: '%', obj: OBJ.luk, get: function (r) { return r.luk; }, valide: function () { return true; },
+    luk:  { nom: 'LUKKAS (rentabilité)', sansEuro: true, unit: '%', obj: OBJ.luk, get: function (r) { return r.luk; }, valide: function () { return true; },
             enjeu: function (r) { return r.luk < OBJ.luk ? nbFin(r) * (OBJ.luk - r.luk) / 100 * VAL.luk : 0; } },
     pack: { nom: 'Pack Confort', unit: '%', obj: OBJ.pack, get: function (r) { return r.pack; }, valide: function () { return true; },
             enjeu: function (r) { var v = r.pmpc > 0 ? r.pmpc : OBJ.pmpc; return r.pack < OBJ.pack ? nbFin(r) * (OBJ.pack - r.pack) / 100 * v : 0; } },

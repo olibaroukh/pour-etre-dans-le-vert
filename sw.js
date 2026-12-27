@@ -3,7 +3,7 @@
 // Ne met rien en cache pour offline (volontairement) afin de toujours servir
 // la dernière version disponible sur le réseau.
 
-const SW_VERSION = '2026.12.27-2';
+const SW_VERSION = '2026.12.27-3';
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();
