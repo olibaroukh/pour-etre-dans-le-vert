@@ -60,4 +60,13 @@ assert.equal(r.cards.length, 0);
 // 7. urgences : zéro vente et CA négatif passent en premier
 r = PEDLV_MOTEUR(base({ anoms: [{ nom: 'Z Z', ca: -300 }] })); assert.match(r.cards[0].titre, /Anomalie CA/);
 const z = base(); z.opts[3].nb = 0; r = PEDLV_MOTEUR(z); assert.ok(r.cards.slice(0, 2).some(c => /Aucune vente/.test(c.titre)));
+// 8. focus du jour : équipe (≤3), individuelles nominatives, entraide ; rien en mode réseau
+r = PEDLV_MOTEUR(base());
+assert.ok(r.focus && r.focus.equipe.length >= 1 && r.focus.equipe.length <= 3, 'focus équipe');
+assert.ok(r.focus.individuelles.length >= 1 && r.focus.individuelles.length <= 3);
+r.focus.individuelles.forEach(i => { assert.ok(i.pour && i.texte.includes(i.pour), 'prénom dans le texte : ' + i.texte); });
+r.focus.equipe.forEach(e => assert.ok(!/Marie|Léa|Karim/.test(e.texte), 'consigne équipe sans nom'));
+assert.ok(r.focus.entraide.length <= 3);
+r.focus.entraide.forEach(e => { if (e.pour) assert.notEqual(e.aidant, e.pour); });
+assert.equal(PEDLV_MOTEUR(base({ isReseau: true })).focus, null);
 console.log('moteur actions prioritaires : OK');
