@@ -3311,7 +3311,7 @@ function norm(s) {
 //    cas où le poste ne recharge jamais spontanément l'index.html à jour.
 //    Si la version installée est obsolète, l'application devient inutilisable
 //    (écran de blocage plein écran, sans possibilité de le fermer).
-const APP_VERSION = '2026.12.27-1'; // à bumper avec SW_VERSION (sw.js) ET version.json à chaque déploiement
+const APP_VERSION = '2026.12.27-3'; // à bumper avec SW_VERSION (sw.js) ET version.json à chaque déploiement
 const VERSION_CHECK_INTERVAL_MS = 3 * 60 * 1000; // 3 minutes
 
 function checkForUpdate() {
@@ -3437,7 +3437,7 @@ document.addEventListener('visibilitychange', () => {
 // Texte injecté tel quel dans le rapport (Function.toString) : pas de dépendance externe,
 // pas de séquence de fermeture de balise script dans le code.
 function PEDLV_MOTEUR(c) {
-  var VAL = Object.assign({ sop: 45, mdc: 30, luk: 35, txe: 120, assur: 60, ta: 25, capture: 0.5 }, c.valeurs || {});
+  var VAL = Object.assign({ sop: 49, mdc: 30, luk: 35, txe: 120, assur: 60, ta: 25, capture: 0.5 }, c.valeurs || {});
   var OBJ = c.OBJ, PRIO = c.PRIO || {}, CUR = c.CUR || '€';
   var opts = c.opts || [], auds = c.auds || [], magasins = c.magasins || [], anoms = c.anoms || [];
   var reseau = !!c.isReseau;
@@ -3486,9 +3486,9 @@ function PEDLV_MOTEUR(c) {
             enjeu: function (r) { return r.pm > 0 && r.pm < OBJ.pm ? (OBJ.pm - r.pm) * nbFin(r) : 0; } },
     sop:  { nom: 'SOP', unit: '%', obj: OBJ.sop, get: function (r) { return r.sop; }, valide: function () { return true; },
             enjeu: function (r) { return r.sop < OBJ.sop ? nbFin(r) * (OBJ.sop - r.sop) / 100 * VAL.sop : 0; } },
-    mdc:  { nom: 'MdC', unit: '%', obj: OBJ.mdc, get: function (r) { return r.mdc; }, valide: function () { return true; },
+    mdc:  { nom: 'MdC (rentabilité)', sansEuro: true, unit: '%', obj: OBJ.mdc, get: function (r) { return r.mdc; }, valide: function () { return true; },
             enjeu: function (r) { return r.mdc < OBJ.mdc ? nbFin(r) * (OBJ.mdc - r.mdc) / 100 * VAL.mdc : 0; } },
-    luk:  { nom: 'LUKKAS', unit: '%', obj: OBJ.luk, get: function (r) { return r.luk; }, valide: function () { return true; },
+    luk:  { nom: 'LUKKAS (rentabilité)', sansEuro: true, unit: '%', obj: OBJ.luk, get: function (r) { return r.luk; }, valide: function () { return true; },
             enjeu: function (r) { return r.luk < OBJ.luk ? nbFin(r) * (OBJ.luk - r.luk) / 100 * VAL.luk : 0; } },
     pack: { nom: 'Pack Confort', unit: '%', obj: OBJ.pack, get: function (r) { return r.pack; }, valide: function () { return true; },
             enjeu: function (r) { var v = r.pmpc > 0 ? r.pmpc : OBJ.pmpc; return r.pack < OBJ.pack ? nbFin(r) * (OBJ.pack - r.pack) / 100 * v : 0; } },
@@ -3670,7 +3670,7 @@ function PEDLV_MOTEUR(c) {
   var ordPers = Object.keys(parPersonne).map(function (nom) {
     var l = parPersonne[nom];
     var top = l.slice(0, 2);
-    var tot = top.reduce(function (s, x) { return s + x.enjeu; }, 0) * VAL.capture;           // montant affiché
+    var tot = top.reduce(function (s, x) { return s + (LEV[x.k].sansEuro ? 0 : x.enjeu); }, 0) * VAL.capture;           // montant affiché (hors MdC : rentabilité, non chiffrable)
     var rang = top.reduce(function (s, x) { return s + x.score; }, 0) * VAL.capture;          // montant de classement (priorités + tendance)
     return { nom: nom, r: opts.filter(function (o) { return o.nom === nom; })[0], l: l, top: top, tot: tot, rang: rang };
   }).sort(function (a, b) { return b.rang - a.rang; });
@@ -3687,11 +3687,11 @@ function PEDLV_MOTEUR(c) {
   }
   var MAX_PERS = reseau ? 4 : 3;
   ordPers.slice(0, MAX_PERS).forEach(function (o) {
-    if (o.tot < 100) return;
+    if (o.tot < 100 && !o.top.some(function (x) { return LEV[x.k].sansEuro; })) return;
     var r = o.r, k1 = o.top[0].k;
     var lignes = o.top.map(function (x, i) {
       var L = LEV[x.k], ph = (i === 0 || (x.t && (x.t.etat === 'chronique' || x.t.etat === 'aggravation'))) ? phraseTend(x.k, x.t) : '';
-      return L.nom + ' ' + fmtVal(x.k, L.get(r)) + ' (obj. ' + fmtVal(x.k, objR(x.k, r)) + ')' + (ph ? ' ' + ph : '') + ' ≈ ' + eur(x.enjeu * VAL.capture);
+      return L.nom + ' ' + fmtVal(x.k, L.get(r)) + ' (obj. ' + fmtVal(x.k, objR(x.k, r)) + ')' + (ph ? ' ' + ph : '') + (L.sansEuro ? ' : ≈ ' + arr(nbFin(r) * Math.max(0, objR(x.k, r) - L.get(r)) / 100) + ' ventes à orienter' : ' ≈ ' + eur(x.enjeu * VAL.capture));
     });
     var mode = o.top[0].t && (o.top[0].t.etat === 'chronique' || o.top[0].t.etat === 'nouveau') ? o.top[0].t.etat : 'standard';
     var ref = meilleur(k1, r);
@@ -3699,13 +3699,13 @@ function PEDLV_MOTEUR(c) {
     var diag = diagnostic(r);
     var conseilTxt = conseil(k1, mode, ref && ref.nom, ref && LEV[k1].get(ref), tag);
     var detail = lignes.join(' · ') + '.' + (diag ? ' Cause probable : ' + diag + '.' : '') + ' ▶ ' + conseilTxt;
-    var titre = prenom(r.nom) + ' — ≈ ' + eur(o.tot) + ' à aller chercher';
+    var titre = o.tot > 0 ? prenom(r.nom) + ' — ≈ ' + eur(o.tot) + ' à aller chercher' + (o.top.some(function (x) { return LEV[x.k].sansEuro; }) ? ' + rentabilité' : '') : prenom(r.nom) + ' — rentabilité à gagner (MdC)';
     add(pPourEnjeu(r, o.tot), titre, detail, tag, o.rang, { noms: [r.nom], leviers: o.top.map(function (x) { return x.k; }), enjeu: o.tot });
   });
 
   // Cartes ÉQUIPE : leviers systémiques classés par enjeu cumulé
   var eq = CLES.filter(function (k) { return systemique[k]; }).map(function (k) {
-    var tot = parLevier[k].reduce(function (s, x) { return s + x.enjeu; }, 0) * VAL.capture * poids(k);
+    var tot = parLevier[k].reduce(function (s, x) { return s + x.enjeu; }, 0) * VAL.capture * poids(k);   // sert au classement
     return { k: k, tot: tot, l: parLevier[k] };
   }).sort(function (a, b) { return b.tot - a.tot; });
   eq.slice(0, 2).forEach(function (e) {
@@ -3719,7 +3719,7 @@ function PEDLV_MOTEUR(c) {
     var detail = e.l.length + '/' + opts.length + ' ' + (reseau ? 'magasins' : 'vendeurs') + ' sous l\'objectif ' + fmtVal(e.k, L.obj) + ' (moy. ' + fmtVal(e.k, moy) + ') : ' + noms.join(', ') + '.'
       + (chron ? ' ' + chron + ' sous l\'objectif depuis plusieurs mois.' : '')
       + ' ▶ ' + conseil(e.k, mode, ref && ref.nom, ref && L.get(ref), tag);
-    add(2, (reseau ? 'Réseau — ' : 'Équipe — ') + L.nom + ' sous l\'objectif (≈ ' + eur(e.tot) + ')', detail, tag, e.tot * 0.9, { leviers: [e.k], noms: e.l.map(function (x) { return x.r.nom; }), enjeu: e.tot });
+    add(2, (reseau ? 'Réseau — ' : 'Équipe — ') + L.nom + ' sous l\'objectif' + (L.sansEuro ? '' : ' (≈ ' + eur(e.tot) + ')'), detail, tag, e.tot * 0.9, { leviers: [e.k], noms: e.l.map(function (x) { return x.r.nom; }), enjeu: e.tot });
   });
 
   // Magasins entre 85 et 95 % (état de la trajectoire)

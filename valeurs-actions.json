@@ -1,6 +1,6 @@
 {
-  "_info": "Hypothèses de valeur (en euros) d'un acte de vente, utilisées par PEDLV pour classer les actions prioritaires par enjeu. Elles servent uniquement à comparer les leviers entre eux : à ajuster selon la réalité du réseau. sop = valeur moyenne d'une garantie SOP vendue ; mdc = surcroît moyen de marge/CA d'une vente en marque exclusive ou intemporelle ; luk = valeur moyenne d'un LUKKAS ; capture = part de l'écart à l'objectif qu'on estime réellement récupérable d'ici la fin du mois (0,5 = la moitié).",
-  "sop": 45,
+  "_info": "Hypothèses de valeur (en euros) d'un acte de vente, utilisées par PEDLV pour classer les actions prioritaires par enjeu. Elles servent uniquement à comparer les leviers entre eux : à ajuster selon la réalité du réseau. sop = valeur moyenne d'une garantie SOP vendue ; mdc = poids de classement uniquement (la rentabilité des MdC ne se chiffre pas en euros : jamais affiché) ; luk = poids de classement uniquement, comme mdc (jamais affiché en euros) ; capture = part de l'écart à l'objectif qu'on estime réellement récupérable d'ici la fin du mois (0,5 = la moitié).",
+  "sop": 49,
   "mdc": 30,
   "luk": 35,
   "capture": 0.5
