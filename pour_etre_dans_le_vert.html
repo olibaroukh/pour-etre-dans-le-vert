@@ -2052,7 +2052,43 @@ function checkReady() {
     autoDetectMagasin()
     if (state.posInvalide) setStatus(MSG_POS_INVALIDE, 'err')
     autoDetectJours() // après autoDetectMagasin : le code magasin sert à la règle Alsace-Moselle
+    chargerHistoriquePedlv() // tendance mois par mois des actions prioritaires (jamais bloquant)
   }
+}
+
+// ── Historique mensuel (tendance des actions prioritaires) ──────────────────────────
+// Lit sur le serveur les mois précédents des vendeurs (ou des magasins en mode réseau)
+// pour distinguer un problème chronique, un nouveau problème et une amélioration.
+// Lancé en arrière-plan dès que les 5 fichiers sont chargés ; si la réponse n'est pas
+// arrivée (ou échoue) au moment de générer, le rapport se fait simplement sans tendance.
+async function chargerHistoriquePedlv() {
+  try {
+    const optRows = parseCSV(state.raw['stats_opt'] || '')
+    if (!optRows.length) return
+    const reseau = Object.keys(optRows[0]).includes('Code Magasin')
+    const ids = [...new Set(optRows.map(r => String((reseau ? r['Code Magasin'] : r['Matricule Vendeur']) || '').trim())
+      .filter(x => x && x !== 'null' && !x.toUpperCase().includes('TOTAL') && !(reseau && isNaN(parseInt(x)))))]
+    if (!ids.length) return
+    const ligne1 = ((state.raw['stats_opt'] || '').split('\n')[1] || '').trim() || ((state.raw['pos'] || '').split('\n')[1] || '').trim()
+    const dates = ligne1.match(/(\d{2})\/(\d{2})\/(\d{4})/g) || []
+    const d = (dates[dates.length - 1] || '').split('/')
+    if (d.length !== 3) return
+    const avant = d[2] + '-' + d[1]
+    const cle = avant + '|' + ids.join(',')
+    if (state._histoCle === cle) return
+    state._histoCle = cle
+    state.histo = null
+    const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 8000)
+    const resp = await fetch(RELAY + '/pedlv-historique', {
+      method: 'POST', signal: ctl.signal,
+      headers: { 'Content-Type': 'application/json', 'X-Store-Token': STORE_TOKEN },
+      body: JSON.stringify(reseau ? { codes: ids, avant, mois: 4 } : { matricules: ids, avant, mois: 4 })
+    })
+    clearTimeout(to)
+    if (!resp.ok) return
+    const j = await resp.json()
+    if (j && j.ok && j.historique && state._histoCle === cle) state.histo = j.historique
+  } catch (e) { console.warn('Historique PEDLV indisponible :', e) }
 }
 
 function autoDetectMagasin() {
@@ -2763,6 +2799,7 @@ function generateReport() {
     // ── Opts enrichis ──────────────────────────────────────────────────────
     const opts = activeOpt.sort((a, b) => toNum(b['CA Généré Opt']) - toNum(a['CA Généré Opt'])).map(r => ({
       nom: cap(r['Nom Vendeur']),
+      mat: String(r['Matricule Vendeur'] || '').trim(),
       ca_total: toNum(r['CA Généré Opt+Aud']),
       ca_opt: toNum(r['CA Généré Opt']),
       ca: toNum(r['CA Généré Opt']),
@@ -2836,8 +2873,21 @@ function generateReport() {
     const moisLabel = extractDateObj.toLocaleDateString(locale, { month: 'long', year: 'numeric' })
     const dateLabel = extractDate
 
+    // ── Moteur d'actions prioritaires : mémoire du mois précédent et historique ──
+    const periodeKey = extractDateObj.getFullYear() + '-' + String(extractDateObj.getMonth() + 1).padStart(2, '0')
+    const magKey = pedlvMagKey(_isNetworkMode ? 'reseau-' + (_s.animateur || '') : (codeMagasin || nomMagasin))
+    const moteurCfg = {
+      valeurs: window.PEDLV_VALEURS || {},
+      histo: state.histo || null,
+      prevSnap: pedlvDernierSnapshot(magKey, periodeKey),
+      periode: periodeKey,
+      seed: periodeKey + '|' + magKey,
+      storageKey: pedlvCleActions(magKey, periodeKey),
+    }
+
     // ── Build HTML ─────────────────────────────────────────────────────────
     const html = buildReportHTML({
+      moteur: moteurCfg,
       nomMagasin,
       moisLabel, dateLabel, joursEcoules, jourstotal, joursRest,
       OBJ, magasins, totNbVentes, avgPos, objTotal, rafTotal,
@@ -3091,6 +3141,7 @@ async function archiverRapportPedlv(reportWin, meta) {
     if (!doc || !doc.documentElement) return
     const clone = doc.documentElement.cloneNode(true)
     clone.querySelectorAll('script').forEach(s => s.remove())
+    clone.querySelectorAll('.pcard-actions').forEach(e => e.remove())
     ;['wrapper', 'wrapper2'].forEach(id => {
       const w = clone.querySelector('#' + id)
       if (w) { w.style.transform = ''; w.style.transformOrigin = ''; w.style.marginBottom = '' }
@@ -3260,7 +3311,7 @@ function norm(s) {
 //    cas où le poste ne recharge jamais spontanément l'index.html à jour.
 //    Si la version installée est obsolète, l'application devient inutilisable
 //    (écran de blocage plein écran, sans possibilité de le fermer).
-const APP_VERSION = '2026.12.20-1'; // à bumper avec SW_VERSION (sw.js) ET version.json à chaque déploiement
+const APP_VERSION = '2026.12.27-1'; // à bumper avec SW_VERSION (sw.js) ET version.json à chaque déploiement
 const VERSION_CHECK_INTERVAL_MS = 3 * 60 * 1000; // 3 minutes
 
 function checkForUpdate() {
@@ -3373,6 +3424,425 @@ document.addEventListener('visibilitychange', () => {
 
 </script>
 <script>
+
+// ==== MOTEUR ACTIONS PRIORITAIRES (début) ====
+// Moteur d'analyse des actions prioritaires de PEDLV (français).
+// Fonction PURE : ne touche ni au DOM ni au localStorage. Elle reçoit tout dans `c`
+// et rend { cards, snapshot, bilan }.
+//  - classement par ENJEU en euros (ce que rapporterait un levier ramené à l'objectif)
+//  - diagnostic croisé des indicateurs d'une même personne (cause probable)
+//  - tendance mois par mois (chronique / nouveau / en progrès) si l'historique est fourni
+//  - conseils variés (choisis selon la tendance, jamais deux mois de suite la même variante)
+//  - bilan des actions du mois précédent (statuts « fait / en cours / reporté »)
+// Texte injecté tel quel dans le rapport (Function.toString) : pas de dépendance externe,
+// pas de séquence de fermeture de balise script dans le code.
+function PEDLV_MOTEUR(c) {
+  var VAL = Object.assign({ sop: 45, mdc: 30, luk: 35, txe: 120, assur: 60, ta: 25, capture: 0.5 }, c.valeurs || {});
+  var OBJ = c.OBJ, PRIO = c.PRIO || {}, CUR = c.CUR || '€';
+  var opts = c.opts || [], auds = c.auds || [], magasins = c.magasins || [], anoms = c.anoms || [];
+  var reseau = !!c.isReseau;
+  var jE = Math.max(1, c.joursEcoules || 1), jT = Math.max(jE, c.joursTotal || 22), jR = c.joursRest;
+  var proj = jT / jE;
+  var urgence = jR <= 5, debut = jE <= 8;
+  var histo = c.histo || null;
+  var prev = c.prevSnap || null;
+  var seed = String(c.seed || '');
+
+  // ── Utilitaires ─────────────────────────────────────────────────────────────
+  function hash(s) { var h = 0; for (var i = 0; i < s.length; i++) { h = (h * 31 + s.charCodeAt(i)) | 0; } return Math.abs(h); }
+  function prenom(n) { return reseau ? String(n) : String(n).split(' ')[0]; }
+  function arr(n) { return Math.round(n); }
+  function f1(n) { return (Math.round(n * 10) / 10).toString().replace('.', ','); }
+  function eur(n) {
+    n = Math.max(0, n);
+    if (n >= 1000) return f1(n / 1000) + ' k' + CUR;
+    return (Math.round(n / 10) * 10) + ' ' + CUR;
+  }
+  function nbMois(k) { return k + (k === 1 ? 'er' : 'e') + ' mois'; }
+  function joinNoms(a) { if (a.length <= 1) return a.join(''); return a.slice(0, -1).join(', ') + ' et ' + a[a.length - 1]; }
+  var cartes = [];
+  var _ord = 0;
+  function add(p, titre, detail, tag, score, extra) {
+    var e = { p: p, titre: titre, detail: detail, tag: tag, score: score == null ? -(_ord) : score, _ord: _ord++ };
+    if (extra) for (var k in extra) e[k] = extra[k];
+    cartes.push(e);
+    return e;
+  }
+
+  // ── Définition des leviers optique ──────────────────────────────────────────
+  var nbOpt = Math.max(1, opts.length);
+  var pmsPos = opts.filter(function (r) { return r.pm > 0; });
+  var moyPm = pmsPos.length ? pmsPos.reduce(function (s, r) { return s + r.pm; }, 0) / pmsPos.length : (OBJ.pm || 0);
+  function tPres(r) { var t = c.TAUX && c.TAUX[r.nom]; return (t === undefined || t === null ? 100 : t) / 100; }
+  function pmRef(r) { return r.pm > 0 ? r.pm : moyPm; }
+  function nbFin(r) { return r.nb * proj; }
+
+  // enjeu = euros à aller chercher d'ici la fin du mois si le levier est ramené à l'objectif
+  // (potentiel brut ; le classement applique ensuite le coefficient de capture)
+  var LEV = {
+    tc:   { nom: '% TC', unit: '%', obj: OBJ.tc, get: function (r) { return r.tc; }, valide: function (r) { return r.tc > 0; },
+            enjeu: function (r) { var o = Math.min(OBJ.tc, 100); return r.tc > 0 && r.tc < o ? nbFin(r) * (o / r.tc - 1) * pmRef(r) : 0; } },
+    pm:   { nom: 'Panier moyen', unit: CUR, obj: OBJ.pm, get: function (r) { return r.pm; }, valide: function (r) { return r.pm > 0; },
+            enjeu: function (r) { return r.pm > 0 && r.pm < OBJ.pm ? (OBJ.pm - r.pm) * nbFin(r) : 0; } },
+    sop:  { nom: 'SOP', unit: '%', obj: OBJ.sop, get: function (r) { return r.sop; }, valide: function () { return true; },
+            enjeu: function (r) { return r.sop < OBJ.sop ? nbFin(r) * (OBJ.sop - r.sop) / 100 * VAL.sop : 0; } },
+    mdc:  { nom: 'MdC', unit: '%', obj: OBJ.mdc, get: function (r) { return r.mdc; }, valide: function () { return true; },
+            enjeu: function (r) { return r.mdc < OBJ.mdc ? nbFin(r) * (OBJ.mdc - r.mdc) / 100 * VAL.mdc : 0; } },
+    luk:  { nom: 'LUKKAS', unit: '%', obj: OBJ.luk, get: function (r) { return r.luk; }, valide: function () { return true; },
+            enjeu: function (r) { return r.luk < OBJ.luk ? nbFin(r) * (OBJ.luk - r.luk) / 100 * VAL.luk : 0; } },
+    pack: { nom: 'Pack Confort', unit: '%', obj: OBJ.pack, get: function (r) { return r.pack; }, valide: function () { return true; },
+            enjeu: function (r) { var v = r.pmpc > 0 ? r.pmpc : OBJ.pmpc; return r.pack < OBJ.pack ? nbFin(r) * (OBJ.pack - r.pack) / 100 * v : 0; } },
+    pmpc: { nom: 'PM Pack Confort', unit: CUR, obj: OBJ.pmpc, get: function (r) { return r.pmpc; }, valide: function (r) { return r.pmpc > 0; },
+            enjeu: function (r) { return r.pmpc > 0 && r.pmpc < OBJ.pmpc ? (OBJ.pmpc - r.pmpc) * nbFin(r) * (r.pack / 100) : 0; } }
+  };
+  // Volume (nombre de ventes) : seulement en mode magasin (l'objectif est par vendeur)
+  if (!reseau) {
+    LEV.nb = { nom: 'Nombre de ventes', unit: '', obj: OBJ.nb, get: function (r) { return r.nb; }, valide: function () { return true; },
+               enjeu: function (r) { return Math.max(0, OBJ.nb * proj * tPres(r) - nbFin(r)) * pmRef(r) * 0.6; } };
+  }
+  var CLES = ['tc', 'pm', 'sop', 'mdc', 'luk', 'pack', 'pmpc'].concat(reseau ? [] : ['nb']);
+  function poids(k) { var p = PRIO[k]; return p === 1 ? 1.25 : p === 3 ? 0.75 : 1; }
+  // objectif propre à la personne (présence partielle) pour le volume, sinon objectif commun
+  function objR(k, r) { return k === 'nb' ? Math.max(1, Math.round(OBJ.nb * tPres(r))) : LEV[k].obj; }
+  function faible(k, r) { var L = LEV[k], o = objR(k, r); return o > 0 && L.valide(r) && L.get(r) < o * (k === 'nb' ? 0.75 : 0.85); }
+
+  // ── Tendance (étape 2) ──────────────────────────────────────────────────────
+  var CHAMP_HISTO = { tc: 'tc', pm: 'pm', sop: 'sop', mdc: 'mdc', pack: 'pack', pmpc: 'pmpc', luk: 'luk' };
+  // renvoie { etat, mois, delta } ; etat ∈ chronique | nouveau | progres | aggravation | stable | null
+  function tendance(r, k) {
+    if (!histo || k === 'nb') return null;
+    var cle = r.mat != null ? String(r.mat) : String(r.nom);
+    var h = histo[cle]; if (!h || !h.length) return null;
+    var L = LEV[k], cur = L.get(r), seuil = L.obj * 0.85;
+    var vals = [];
+    for (var i = 0; i < h.length && vals.length < 3; i++) { var v = h[i][CHAMP_HISTO[k]]; if (v != null && isFinite(v) && v > 0) vals.push(+v); }
+    if (!vals.length) return null;
+    var consec = 1; for (var j = 0; j < vals.length; j++) { if (vals[j] < seuil) consec++; else break; }
+    var last = vals[0], gapNow = L.obj - cur, gapPrev = L.obj - last;
+    var delta = cur - last;
+    if (consec >= 3) return { etat: 'chronique', mois: consec, delta: delta };
+    if (consec === 1 && last >= seuil) return { etat: 'nouveau', mois: 1, delta: delta };
+    if (gapPrev > 0 && gapNow <= gapPrev * 0.75) return { etat: 'progres', mois: consec, delta: delta };
+    if (gapPrev > 0 && gapNow >= gapPrev * 1.1) return { etat: 'aggravation', mois: consec, delta: delta };
+    return { etat: 'stable', mois: consec, delta: delta };
+  }
+  function coefTend(t) {
+    if (!t) return 1;
+    return t.etat === 'nouveau' ? 1.2 : t.etat === 'aggravation' ? 1.25 : t.etat === 'chronique' ? 1.1 : t.etat === 'progres' ? 0.6 : 1;
+  }
+  function fmtVal(k, v) { var u = LEV[k].unit; return u === '%' ? arr(v) + '%' : u === '' ? arr(v) + ' ventes' : arr(v) + ' ' + CUR; }
+  function phraseTend(k, t) {
+    if (!t) return '';
+    var d = LEV[k].unit === '%' ? (t.delta >= 0 ? '+' : '') + f1(t.delta) + ' pt' : (t.delta >= 0 ? '+' : '') + arr(t.delta) + ' ' + CUR;
+    if (t.etat === 'chronique') return nbMois(t.mois) + ' sous l\'objectif';
+    if (t.etat === 'nouveau') return 'nouveau (dans les clous le mois dernier)';
+    if (t.etat === 'progres') return 'en progrès (' + d + ')';
+    if (t.etat === 'aggravation') return 'se dégrade (' + d + ')';
+    return '';
+  }
+
+  // ── Bibliothèque de conseils (variantes) ────────────────────────────────────
+  var CONS = {
+    sop: {
+      standard: ['Annoncer la garantie SOP dès le choix de la monture, avant le prix.', 'Avant d\'encaisser, vérifier que la SOP figure bien sur chaque devis.', 'Répéter 2 min en équipe la phrase de présentation de la SOP.'],
+      chronique: ['Observer 3 ventes en binôme : à quel moment la SOP est-elle proposée ?', 'Reprendre le script SOP avec {ref}, puis point dans 15 jours.'],
+      nouveau: ['SOP en chute récente : chercher ce qui a changé et en parler cette semaine.'],
+      fin: ['Fin de mois : proposer la SOP sur toutes les paires restantes.']
+    },
+    pm: {
+      standard: ['Présenter la gamme haute d\'abord et laisser le client redescendre.', 'Proposer un verre amélioré (traitement, progressif haut de gamme) avant la monture seule.', 'Faire essayer 2 montures de niveaux différents pour ancrer la valeur.'],
+      chronique: ['Entretien montée en gamme, avec observation de 3 ventes complètes.', 'Reprendre avec {ref} la présentation des verres haut de gamme, point dans 15 jours.'],
+      nouveau: ['Panier en baisse ce mois : regarder les dernières ventes (remises ? choix de verres ?).'],
+      fin: ['Fin de mois : proposer une option de montée en gamme sur chaque vente restante.']
+    },
+    tc: {
+      standard: ['Relancer chaque devis non transformé sous 48 h, avec une proposition concrète.', 'Réserver un créneau fixe par jour aux relances de devis et en garder la trace.', 'Avant de laisser partir un client sans achat, fixer une date de rappel.'],
+      chronique: ['Passer en revue les devis non transformés avec la personne : motifs, délais, prix. Choisir 1 ou 2 axes.', 'Binôme avec {ref} sur la conclusion de la vente et la relance des devis.'],
+      nouveau: ['Concrétisation en baisse récente : vérifier les devis restés sans relance.'],
+      fin: ['Fin de mois : relancer d\'abord les devis déjà chiffrés, ventes les plus rapides.']
+    },
+    mdc: {
+      standard: ['Présenter en premier les marques exclusives et intemporelles, avec leurs atouts.', 'Mettre une monture MdC dans chaque sélection de départ.'],
+      chronique: ['Atelier produit 15 min avec {ref} : arguments MdC, puis jeu de rôle.', 'Revoir la mise en avant en boutique : les MdC doivent être vues en premier.'],
+      nouveau: ['MdC en baisse récente : vérifier la mise en avant et la sélection de départ.'],
+      fin: ['Fin de mois : orienter vers les MdC sur chaque vente restante.']
+    },
+    luk: {
+      standard: ['Citer LUKKAS en une phrase dès l\'essayage, à chaque vente.', 'Fixer un engagement (ex. 1 LUKKAS sur 8 ventes) et le suivre en fin de semaine.'],
+      chronique: ['Reprendre l\'argumentaire LUKKAS avec {ref}, puis jeu de rôle.'],
+      nouveau: ['LUKKAS en baisse récente : revoir en équipe pourquoi il n\'est plus proposé.'],
+      fin: ['Fin de mois : proposer LUKKAS sur les ventes restantes.']
+    },
+    pack: {
+      standard: ['Proposer le Pack Confort sur toutes les ventes, bénéfice avant prix.', 'Intégrer le Pack Confort dès le devis, pas en fin de vente.'],
+      chronique: ['Reprendre l\'argumentaire Pack Confort avec {ref}, puis jeu de rôle.'],
+      nouveau: ['Pack Confort en baisse récente : est-il toujours présenté dès le devis ?'],
+      fin: ['Fin de mois : proposer le Pack Confort sur chaque vente restante.']
+    },
+    pmpc: {
+      standard: ['Orienter vers la formule de Pack Confort la plus complète, bénéfices détaillés.'],
+      chronique: ['Revoir avec {ref} comment présenter les formules de Pack Confort.'],
+      nouveau: ['PM du Pack Confort en baisse : revoir les formules proposées.'],
+      fin: ['Fin de mois : proposer la formule complète sur les ventes restantes.']
+    }
+  };
+  CONS.nb = {
+    standard: ['Programmer 5 relances du fichier clients cette semaine et caler les rendez-vous.', 'Demander une recommandation aux clients satisfaits ; noter les rendez-vous pris.', 'Fixer un objectif de rendez-vous par semaine, point chaque vendredi.'],
+    chronique: ['Entretien sur l\'organisation du temps : rendez-vous et relances plutôt qu\'attente en magasin.', 'Observer avec {ref} comment les rendez-vous sont obtenus, point dans 15 jours.'],
+    nouveau: ['Ventes en chute : vérifier absences, planning et relances en cours.'],
+    fin: ['Fin de mois : relancer les clients déjà venus, ventes les plus rapides.']
+  };
+  var tagVariantes = {};
+  function conseil(k, mode, refNom, refVal, tag) {
+    var bloc = CONS[k] || {};
+    var m = (mode === 'chronique' || mode === 'nouveau') ? mode : (urgence ? 'fin' : 'standard');
+    var liste = bloc[m] && bloc[m].length ? bloc[m] : bloc.standard || [''];
+    if (!refNom) { var sansRef = liste.filter(function (x) { return x.indexOf('{ref}') < 0; }); liste = sansRef.length ? sansRef : (bloc.standard || ['']).filter(function (x) { return x.indexOf('{ref}') < 0; }); if (!liste.length) liste = ['']; }
+    var idx = hash(seed + tag + m) % liste.length;
+    var pv = prev && prev.variantes && prev.variantes[tag];
+    if (pv != null && liste.length > 1 && idx === pv) idx = (idx + 1) % liste.length;
+    tagVariantes[tag] = idx;
+    var t = liste[idx];
+    if (t.indexOf('{ref}') >= 0) t = t.replace('{ref}', prenom(refNom) + (refVal ? ' (' + fmtVal(k, refVal) + ')' : ''));
+    return t;
+  }
+
+  // ── Diagnostic croisé d'une personne ────────────────────────────────────────
+  function diagnostic(r) {
+    var t = tPres(r), nbObj = Math.max(1, OBJ.nb * t);
+    var ratioNb = r.nb / nbObj;
+    var tcOk = r.tc >= OBJ.tc * 0.9, tcBas = r.tc > 0 && r.tc < OBJ.tc * 0.85;
+    var pmBas = r.pm > 0 && r.pm < OBJ.pm * 0.85;
+    var sopBas = r.sop < OBJ.sop * 0.7, mdcBas = r.mdc < OBJ.mdc * 0.85, packBas = r.pack < OBJ.pack * 0.7;
+    if (reseau) ratioNb = 1;
+    if (joursRestOk() && ratioNb < 0.75 && tcOk) return 'concrétise bien mais voit peu de clients (flux)';
+    if (joursRestOk() && ratioNb < 0.75 && tcBas) return 'peu de clients ET devis mal transformés';
+    if (ratioNb >= 0.9 && pmBas && (mdcBas || packBas)) return 'volume correct, montée en gamme trop tardive';
+    if (ratioNb >= 0.9 && pmBas) return 'volume correct, panier bas (remises ? verres ?)';
+    if (tcOk && pmBas) return 'vend facilement mais sur des paniers bas';
+    if (sopBas && !pmBas && !tcBas) return 'solide partout, SOP simplement oubliée (réflexe)';
+    if (tcBas && !pmBas) return 'bon panier mais devis non transformés';
+    return '';
+  }
+  function joursRestOk() { return jE > 8; }
+
+  // ── 1. URGENCES (P1) ────────────────────────────────────────────────────────
+  anoms.forEach(function (r) {
+    add(1, 'Anomalie CA — ' + r.nom, 'CA négatif détecté (' + r.ca.toFixed(0) + CUR + '). Avoirs ou retours non compensés — à régulariser avant clôture mensuelle.', 'anomalieca', 1e9);
+  });
+  var ventesZero = opts.filter(function (r) { return r.nb === 0; });
+  if (ventesZero.length) {
+    var n0 = ventesZero.map(function (r) { return prenom(r.nom); }).join(', ');
+    add(1, 'Aucune vente — ' + n0, n0 + (ventesZero.length > 1 ? ' n\'ont' : ' n\'a') + ' réalisé aucune vente ce mois. Comprendre le blocage en priorité absolue.', 'aucunevente', 1e9 - 1);
+  }
+  if (OBJ.proth > 0 && jE >= 3) {
+    if (c.totCaAud === 0) add(1, 'CA audio nul', 'Aucun CA audio depuis le début du mois. Facturer les dossiers en attente sans délai. Lancer ou relancer les tests auditifs.', 'caaudionul', 1e9 - 2);
+    else if (c.totProth === 0) add(1, 'Aucune prothèse ce mois', 'Aucune prothèse ce mois. Actions : rappeler les clients sans prothèse depuis 4 ans, relancer les devis audio en attente, proposer des essais sur les dépistages récents.', 'prothzero', 1e9 - 2);
+  }
+  magasins.filter(function (m) { return m.pos < 85; }).sort(function (a, b) { return a.pos - b.pos; }).forEach(function (m) {
+    add(1, m.nom + ' — ' + f1(m.pos) + '% de l\'objectif projeté (' + m.obj + 'k' + CUR + ')', 'Reste à faire : ' + f1(m.raf) + 'k' + CUR + ' par jour sur ' + (jR <= 0 ? 'le dernier jour' : jR + ' jours') + '. Concentrer l\'énergie sur les devis déjà chiffrés et les ventes à fort panier.', 'magretard' + m.nom, 1e9 - 10 - m.pos);
+  });
+
+  // ── 2. ANALYSE PAR LEVIER ET PAR PERSONNE (optique) ─────────────────────────
+  var parLevier = {};   // k → liste des {r, enjeu, t}
+  var parPersonne = {}; // nom → liste des {k, enjeu, t}
+  var systemique = {};
+  CLES.forEach(function (k) {
+    var L = LEV[k]; if (!L.obj) return;
+    var faibles = opts.filter(function (r) { return r.nb > 0 && faible(k, r); });
+    parLevier[k] = faibles.map(function (r) { var e = L.enjeu(r); return { r: r, enjeu: e, t: tendance(r, k) }; }).filter(function (x) { return x.enjeu > 0; });
+    // systémique : plus de la moitié de l'équipe sous le seuil (au moins 2 personnes)
+    systemique[k] = opts.length >= 2 && parLevier[k].length >= Math.max(2, Math.ceil(opts.length * 0.6));
+  });
+
+  // Cartes PERSONNE : enjeu cumulé sur les leviers non systémiques
+  opts.forEach(function (r) {
+    if (r.nb <= 0) return;
+    var l = [];
+    CLES.forEach(function (k) {
+      if (systemique[k]) return;
+      var x = (parLevier[k] || []).filter(function (y) { return y.r === r; })[0];
+      if (x) l.push({ k: k, enjeu: x.enjeu, t: x.t, score: x.enjeu * poids(k) * coefTend(x.t) });
+    });
+    l.sort(function (a, b) { return b.score - a.score; });
+    if (l.length) parPersonne[r.nom] = l;
+  });
+  var ordPers = Object.keys(parPersonne).map(function (nom) {
+    var l = parPersonne[nom];
+    var top = l.slice(0, 2);
+    var tot = top.reduce(function (s, x) { return s + x.enjeu; }, 0) * VAL.capture;           // montant affiché
+    var rang = top.reduce(function (s, x) { return s + x.score; }, 0) * VAL.capture;          // montant de classement (priorités + tendance)
+    return { nom: nom, r: opts.filter(function (o) { return o.nom === nom; })[0], l: l, top: top, tot: tot, rang: rang };
+  }).sort(function (a, b) { return b.rang - a.rang; });
+
+  function meilleur(k, sauf) {
+    var best = null;
+    opts.forEach(function (r) { if (r === sauf || r.nb <= 0 || !LEV[k].valide(r)) return; if (!best || LEV[k].get(r) > LEV[k].get(best)) best = r; });
+    return best && LEV[k].get(best) >= objR(k, best) * 0.85 ? best : null;
+  }
+  function pPourEnjeu(r, enjeu) {
+    var obj = Math.max(1, (c.OBJ_CA || 20) * 1000 * tPres(r));
+    var part = enjeu / obj;
+    return part >= 0.15 ? 1 : part >= 0.07 ? 2 : 3;
+  }
+  var MAX_PERS = reseau ? 4 : 3;
+  ordPers.slice(0, MAX_PERS).forEach(function (o) {
+    if (o.tot < 100) return;
+    var r = o.r, k1 = o.top[0].k;
+    var lignes = o.top.map(function (x, i) {
+      var L = LEV[x.k], ph = (i === 0 || (x.t && (x.t.etat === 'chronique' || x.t.etat === 'aggravation'))) ? phraseTend(x.k, x.t) : '';
+      return L.nom + ' ' + fmtVal(x.k, L.get(r)) + ' (obj. ' + fmtVal(x.k, objR(x.k, r)) + ')' + (ph ? ' ' + ph : '') + ' ≈ ' + eur(x.enjeu * VAL.capture);
+    });
+    var mode = o.top[0].t && (o.top[0].t.etat === 'chronique' || o.top[0].t.etat === 'nouveau') ? o.top[0].t.etat : 'standard';
+    var ref = meilleur(k1, r);
+    var tag = 'pers_' + r.nom.toLowerCase().replace(/[^a-z]/g, '') + '_' + k1;
+    var diag = diagnostic(r);
+    var conseilTxt = conseil(k1, mode, ref && ref.nom, ref && LEV[k1].get(ref), tag);
+    var detail = lignes.join(' · ') + '.' + (diag ? ' Cause probable : ' + diag + '.' : '') + ' ▶ ' + conseilTxt;
+    var titre = prenom(r.nom) + ' — ≈ ' + eur(o.tot) + ' à aller chercher';
+    add(pPourEnjeu(r, o.tot), titre, detail, tag, o.rang, { noms: [r.nom], leviers: o.top.map(function (x) { return x.k; }), enjeu: o.tot });
+  });
+
+  // Cartes ÉQUIPE : leviers systémiques classés par enjeu cumulé
+  var eq = CLES.filter(function (k) { return systemique[k]; }).map(function (k) {
+    var tot = parLevier[k].reduce(function (s, x) { return s + x.enjeu; }, 0) * VAL.capture * poids(k);
+    return { k: k, tot: tot, l: parLevier[k] };
+  }).sort(function (a, b) { return b.tot - a.tot; });
+  eq.slice(0, 2).forEach(function (e) {
+    var L = LEV[e.k];
+    var moy = e.l.reduce(function (s, x) { return s + L.get(x.r); }, 0) / e.l.length;
+    var ref = meilleur(e.k, null);
+    var chron = e.l.filter(function (x) { return x.t && x.t.etat === 'chronique'; }).length;
+    var mode = chron >= Math.ceil(e.l.length / 2) ? 'chronique' : 'standard';
+    var tag = 'equipe_' + e.k;
+    var noms = e.l.slice().sort(function (a, b) { return L.get(a.r) - L.get(b.r); }).slice(0, 3).map(function (x) { return prenom(x.r.nom) + ' ' + fmtVal(e.k, L.get(x.r)); });
+    var detail = e.l.length + '/' + opts.length + ' ' + (reseau ? 'magasins' : 'vendeurs') + ' sous l\'objectif ' + fmtVal(e.k, L.obj) + ' (moy. ' + fmtVal(e.k, moy) + ') : ' + noms.join(', ') + '.'
+      + (chron ? ' ' + chron + ' sous l\'objectif depuis plusieurs mois.' : '')
+      + ' ▶ ' + conseil(e.k, mode, ref && ref.nom, ref && L.get(ref), tag);
+    add(2, (reseau ? 'Réseau — ' : 'Équipe — ') + L.nom + ' sous l\'objectif (≈ ' + eur(e.tot) + ')', detail, tag, e.tot * 0.9, { leviers: [e.k], noms: e.l.map(function (x) { return x.r.nom; }), enjeu: e.tot });
+  });
+
+  // Magasins entre 85 et 95 % (état de la trajectoire)
+  magasins.filter(function (m) { return m.pos >= 85 && m.pos < 95; }).sort(function (a, b) { return a.pos - b.pos; }).forEach(function (m) {
+    add(2, m.nom + ' — ' + f1(m.pos) + '% — trajectoire à surveiller', 'Reste à faire : ' + f1(m.raf) + 'k' + CUR + ' par jour sur ' + (jR <= 0 ? 'le dernier jour' : jR + ' jours') + '. Quelques ventes bien ciblées suffisent à passer au vert.', 'magjaune' + m.nom, 300);
+  });
+
+  // ── 3. AUDIO ────────────────────────────────────────────────────────────────
+  var pmApp = function (a) { return a.pm_app > 0 ? a.pm_app : (OBJ.pm_app || 0); };
+  var audProth = auds.filter(function (a) { return a.proth < OBJ.proth * 0.85; }).sort(function (a, b) { return a.proth - b.proth; });
+  if (audProth.length && OBJ.proth > 0) {
+    var eA = audProth.reduce(function (s, a) { return s + (OBJ.proth - a.proth) * pmApp(a) * proj; }, 0) * VAL.capture;
+    var dA = audProth.length === 1
+      ? prenom(audProth[0].nom) + ' à ' + audProth[0].proth + ' prothèses sur ' + OBJ.proth + ' attendues (≈ ' + eur(eA) + ' à aller chercher). Analyser le taux de concrétisation et les dossiers en cours.'
+      : audProth.slice(0, 3).map(function (a) { return prenom(a.nom) + ' ' + a.proth + '/' + OBJ.proth; }).join(', ') + ' (≈ ' + eur(eA) + ' à aller chercher).';
+    add(auds.some(function (a) { return a.proth < OBJ.proth * 0.5; }) ? 1 : (PRIO.proth || 2), 'Prothèses — ' + audProth.length + ' audioprothésiste' + (audProth.length > 1 ? 's' : '') + ' sous l\'objectif', dA, 'audio_proth', eA);
+  }
+  var avgTa = c.taTot != null && c.taTot >= 0 ? c.taTot : (auds.length ? auds.reduce(function (s, a) { return s + a.ta; }, 0) / auds.length : 0);
+  if (OBJ.ta && avgTa < OBJ.ta - 10) {
+    var all = opts.concat(auds), ta0 = all.filter(function (r) { return r.ta === 0; });
+    var dT = !ta0.length
+      ? 'Seulement ' + arr(avgTa) + '% des clients ont fait un test auditif (objectif ' + OBJ.ta + '%). Intégrer le dépistage à l\'accueil, à proposer à chaque client.'
+      : ta0.length === all.length
+      ? 'Aucun test réalisé ce mois. Intégrer le dépistage auditif à l\'accueil, à proposer à chaque client. ' + (urgence ? 'Objectif : au moins un test par jour jusqu\'à la fin du mois.' : 'Poser l\'habitude dès maintenant.')
+      : ta0.slice(0, 3).map(function (a) { return prenom(a.nom); }).join(', ') + ' à 0%. Intégrer le test auditif à l\'accueil client de manière systématique.';
+    add(PRIO.ta || 2, 'Test auditif — ' + arr(avgTa) + '% (obj. ' + OBJ.ta + '%)', dT, 'audio_ta', 150);
+  }
+  var audTxe = auds.filter(function (a) { return a.txe < OBJ.txe && a.txe > 0; }).sort(function (a, b) { return a.txe - b.txe; });
+  if (audTxe.length) add(PRIO.txe || 3, 'Taux de réussite d\'essai — sous l\'objectif ' + OBJ.txe + '%', audTxe.slice(0, 3).map(function (a) { return prenom(a.nom) + ' ' + a.txe.toFixed(0) + '%'; }).join(' — ') + '. Soigner le suivi des essais et relancer avant expiration.', 'audio_txe', 120);
+  var audAs = auds.filter(function (a) { return a.assur < OBJ.assur * 0.5; });
+  if (audAs.length) add(PRIO.assur || 3, 'Assurance audio — sous la moitié de l\'objectif ' + OBJ.assur + '%', audAs.map(function (a) { return prenom(a.nom) + (a.assur === 0 ? ' (0%)' : ' ' + a.assur.toFixed(0) + '%'); }).join(', ') + '. Systématiser la présentation d\'AudioPrev à chaque adaptation prothétique.', 'audio_assur', 100);
+
+  // ── 4. PROGRÈS À ENCOURAGER (tendance) ──────────────────────────────────────
+  var encouragements = [];
+  if (histo) {
+    CLES.forEach(function (k) {
+      (parLevier[k] || []).forEach(function (x) {
+        if (x.t && x.t.etat === 'progres') encouragements.push({ k: k, r: x.r, t: x.t });
+      });
+    });
+    // progrès marqués sur un levier encore sous l'objectif, + retours à l'objectif
+    opts.forEach(function (r) {
+      CLES.forEach(function (k) {
+        var L = LEV[k]; if (!L.obj || !L.valide(r) || faible(k, r)) return;
+        var t = tendance(r, k);
+        if (t && t.etat === 'stable' && t.mois === 1 && t.delta > 0) { /* au-dessus du seuil et en hausse */ }
+      });
+    });
+  }
+  encouragements.sort(function (a, b) { return Math.abs(b.t.delta) - Math.abs(a.t.delta); }).slice(0, 2).forEach(function (e) {
+    var L = LEV[e.k];
+    add(4, '💪 ' + prenom(e.r.nom) + ' progresse sur ' + L.nom, prenom(e.r.nom) + ' est à ' + fmtVal(e.k, L.get(e.r)) + ' (' + phraseTend(e.k, e.t) + '). L\'objectif est à ' + fmtVal(e.k, L.obj) + ' : le dire à la personne, et garder la méthode qui marche.', 'prog_' + e.k + '_' + e.r.nom.toLowerCase().replace(/[^a-z]/g, ''), 50);
+  });
+
+  // ── 5. TRI FINAL ────────────────────────────────────────────────────────────
+  cartes.sort(function (a, b) { return a.p - b.p || b.score - a.score || a._ord - b._ord; });
+  var MAXP = c.MAX_PRIO || 9;
+  var gardees = cartes.slice(0, MAXP);
+
+  // ── 6. SNAPSHOT (pour le suivi du mois suivant) ─────────────────────────────
+  var snap = { periode: c.periode || null, variantes: tagVariantes, cartes: [] };
+  gardees.forEach(function (card) {
+    if (!card.leviers || !card.noms) return;
+    var valeurs = {};
+    card.noms.forEach(function (nom) {
+      var r = opts.filter(function (o) { return o.nom === nom; })[0]; if (!r) return;
+      valeurs[nom] = {}; card.leviers.forEach(function (k) { valeurs[nom][k] = LEV[k].get(r); });
+    });
+    snap.cartes.push({ tag: card.tag, titre: card.titre, leviers: card.leviers, valeurs: valeurs });
+  });
+
+  // ── 7. BILAN DU MOIS PRÉCÉDENT ──────────────────────────────────────────────
+  var bilan = [];
+  if (prev && prev.cartes) {
+    prev.cartes.forEach(function (pc) {
+      var avant = [], apres = [];
+      Object.keys(pc.valeurs || {}).forEach(function (nom) {
+        var r = opts.filter(function (o) { return o.nom === nom; })[0]; if (!r) return;
+        (pc.leviers || []).forEach(function (k) {
+          if (!LEV[k] || pc.valeurs[nom][k] == null) return;
+          var a = pc.valeurs[nom][k], b = LEV[k].get(r), d = b - a;
+          var gapA = LEV[k].obj - a;
+          var amel = gapA > 0 ? d >= Math.max(gapA * 0.25, LEV[k].unit === '%' ? 2 : 10) : d >= 0;
+          var degr = d <= -(LEV[k].unit === '%' ? 2 : 10);
+          bilan.push({ tag: pc.tag, titre: pc.titre, nom: nom, k: k, lib: LEV[k].nom, avant: a, apres: b, delta: d, verdict: amel ? 'mieux' : degr ? 'pire' : 'stable', txt: prenom(nom) + ' — ' + LEV[k].nom + ' ' + fmtVal(k, a) + ' → ' + fmtVal(k, b) });
+        });
+      });
+    });
+  }
+
+  return { cards: gardees, snapshot: snap, bilan: bilan, hors: cartes.slice(MAXP) };
+}
+// ==== MOTEUR ACTIONS PRIORITAIRES (fin) ====
+
+// ── Mémoire des actions prioritaires, par magasin et par mois (navigateur du poste) ──
+// Sert à (1) vérifier le mois suivant si les actions ont porté leurs fruits,
+// (2) éviter de redonner le même conseil deux mois de suite.
+function pedlvMagKey(x) { return String(x || 'magasin').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'magasin' }
+function pedlvCleActions(magKey, periode) { return 'oc_a2_' + magKey + '_' + periode }
+function pedlvDernierSnapshot(magKey, periode) {
+  try {
+    const pref = 'oc_a2_' + magKey + '_'
+    let best = null
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i)
+      if (!k || k.indexOf(pref) !== 0) continue
+      const p = k.slice(pref.length)
+      if (!/^\d{4}-\d{2}$/.test(p) || p >= periode) continue
+      if (!best || p > best.p) best = { p: p, k: k }
+    }
+    if (!best) return null
+    const rec = JSON.parse(localStorage.getItem(best.k) || 'null')
+    if (!rec || !rec.snapshot) return null
+    return Object.assign({}, rec.snapshot, { statuts: rec.statuts || {}, periode: best.p })
+  } catch (e) { return null }
+}
+// Valeur d'un point de levier en euros (hypothèses modifiables dans valeurs-actions.json)
+window.PEDLV_VALEURS = {}
+fetch('valeurs-actions.json?_=' + Date.now(), { cache: 'no-store' })
+  .then(r => r.ok ? r.json() : null)
+  .then(data => { if (data) Object.keys(data).forEach(k => { const v = Number(data[k]); if (k.charAt(0) !== '_' && isFinite(v) && v >= 0) window.PEDLV_VALEURS[k] = v }) })
+  .catch(() => {})
+
 
 function buildReportHTML(d) {
   const nomMagasin = d.nomMagasin || 'Optical Center'
@@ -4061,6 +4531,11 @@ function buildReportHTML(d) {
   .p4-head-bg{border-left-color:#3B6D11;background:linear-gradient(135deg,#0D2008,#162E0C)}
   .prio-intro{grid-column:1/-1;padding:8px 12px;background:rgba(0,0,0,0.08);border-radius:4px;border-left:3px solid #E2231A;font-size:10px;color:#1a1a1a;font-weight:500;margin-bottom:2px}
   .pcard-recurrent{display:inline-block;margin-left:6px;font-size:8px;background:rgba(255,165,0,0.25);color:#FFA500;border:1px solid rgba(255,165,0,0.4);border-radius:3px;padding:1px 4px;vertical-align:middle;font-weight:normal}
+  .prio-bilan{grid-column:1/-1;padding:5px 10px;background:rgba(59,109,17,0.08);border-radius:4px;border-left:3px solid #3B6D11;font-size:8px;color:#2C2C2A;line-height:1.5}
+  .pcard-actions{display:flex;align-items:center;gap:4px;margin-top:3px;font-size:7px;color:#888780}
+  .pcard-actions button{font-size:7px;padding:1px 5px;border:1px solid #ccc;border-radius:3px;background:#fff;color:#5F5E5A;cursor:pointer}
+  .pcard-actions button.on{background:#3B6D11;border-color:#3B6D11;color:#fff}
+  @media print{.pcard-actions{display:none!important}}
   .p4-head-bg .pcard-title{color:#C8EDAA}
   .p4-head-bg .pcard-detail{color:#8DC85A}
   /* Legend */
@@ -4327,12 +4802,13 @@ async function envoyerEcran() {
   try {
     const { jsPDF } = window.jspdf, doc = new jsPDF({ unit: 'mm', format: 'a4', orientation: 'landscape' });
     const barre = document.getElementById('print-bar'); barre.style.display = 'none';
+    const _acts = Array.from(document.querySelectorAll('.pcard-actions')); _acts.forEach(e => { e.style.display = 'none'; });
     const p2 = document.getElementById('page2'), wrap = document.getElementById('wrapper');
     const pages = [];
     if (p2) { p2.style.display = 'none'; pages.push(await html2canvas(wrap, { scale: 2, backgroundColor: '#ffffff', logging: false })); p2.style.display = '';
       pages.push(await html2canvas(p2, { scale: 2, backgroundColor: '#ffffff', logging: false })); }
     else pages.push(await html2canvas(wrap, { scale: 2, backgroundColor: '#ffffff', logging: false }));
-    barre.style.display = '';
+    barre.style.display = ''; _acts.forEach(e => { e.style.display = ''; });
     pages.forEach((c, i) => { if (i) doc.addPage(); const W = 297, H = 210, r = Math.min(W / c.width, H / c.height);
       doc.addImage(c.toDataURL('image/jpeg', 0.9), 'JPEG', (W - c.width * r) / 2, 0, c.width * r, c.height * r); });
     const b64 = doc.output('datauristring').split(',')[1];
@@ -4566,6 +5042,7 @@ ${podiumHTML ? `<div class="podium-section">
 </div></div>
 
 ${'<'+'script>'}
+${PEDLV_MOTEUR.toString()}
 // Données injectées via JSON sécurisé
 var DARK_MODE=${d.dark_mode ? 'true' : 'false'};
 window.__rapportData={opts:${JSON.stringify(opts)},anoms:${JSON.stringify(d.anoms)},auds:${JSON.stringify(auds)},magasins:${JSON.stringify(d.magasins)}};
@@ -4917,6 +5394,19 @@ if (auds.length > 0 && auds.every(a=>a.proth >= OBJ.proth)) {
   addFelicitation('🦻', 'Prothèses — objectif atteint', prenom(top.nom)+' mène avec '+top.proth+' prothèses. Tous les audioprothésistes dans les clous — excellent travail !');
 }
 
+// ─── MOTEUR 2 (français) : classement par enjeu en €, diagnostic croisé, tendance, suivi ───
+// Remplace les cartes calculées ci-dessus ; en cas d'erreur, on garde le calcul historique.
+let _moteur = null;
+const _M = ${JSON.stringify(d.moteur || {})};
+if (RAPPORT_LANG === 'fr' && typeof PEDLV_MOTEUR === 'function') {
+  try {
+    const _res = PEDLV_MOTEUR({ OBJ:OBJ, OBJ_CA:OBJ_CA, CUR:CUR, PRIO:PRIO, MAX_PRIO:MAX_PRIO, TAUX:TAUX, isReseau:IS_RESEAU,
+      joursEcoules:JOURS_ECOULES, joursTotal:JOURS_TOTAL, joursRest:joursRest, opts:optsOpt, auds:auds, magasins:magasins, anoms:anoms,
+      taTot:TA_TOT, totCaAud:TOT_CA_AUD, totProth:TOT_PROTH, valeurs:_M.valeurs, histo:_M.histo, prevSnap:_M.prevSnap, seed:_M.seed, periode:_M.periode });
+    if (_res && _res.cards) { prios.length = 0; _res.cards.forEach(function(c){ prios.push(c); }); _moteur = _res; }
+  } catch(e) { console.warn('Moteur actions : repli sur le calcul historique', e); }
+}
+
 // ─── COMPLÉTER JUSQU'À 9 AVEC FÉLICITATIONS ──────────────────────────────────
 const slotsRestants = MAX_PRIO - prios.length;
 for (let i = 0; i < Math.min(slotsRestants, felicitations.length); i++) {
@@ -4956,6 +5446,23 @@ const introTone = avgPosVal >= 100
   ? "🟡 "+tr('intro_jaune',{pct:avgPosVal.toFixed(1)})
   : "🔴 "+tr('intro_rouge',{pct:avgPosVal.toFixed(1)});
 pg.innerHTML = '<div class="prio-intro">'+introTone+'</div>';
+// Suivi des actions (statuts saisis dans ce navigateur, conservés pour le bilan du mois suivant)
+let _recA2 = null;
+try { _recA2 = _moteur && _M.storageKey ? JSON.parse(localStorage.getItem(_M.storageKey) || 'null') : null; } catch(e) {}
+const _statuts = (_recA2 && _recA2.statuts) || {};
+function _saveA2() {
+  if (!_moteur || !_M.storageKey) return;
+  try { localStorage.setItem(_M.storageKey, JSON.stringify({ periode:_M.periode, snapshot:_moteur.snapshot, statuts:_statuts, maj:Date.now() })); } catch(e) {}
+}
+// Bilan des actions du mois dernier (affiché seulement s'il existe un historique enregistré)
+if (_moteur && _moteur.bilan && _moteur.bilan.length) {
+  const _ST = { fait:'fait', encours:'en cours', reporte:'reporté' };
+  const _prevSt = (_M.prevSnap && _M.prevSnap.statuts) || {};
+  const _V = { mieux:'✅', stable:'➖', pire:'🔻' };
+  const _lignes = _moteur.bilan.slice().sort(function(a,b){ return (a.verdict==='pire'?0:a.verdict==='mieux'?1:2)-(b.verdict==='pire'?0:b.verdict==='mieux'?1:2); }).slice(0,6)
+    .map(function(b){ return _V[b.verdict]+' '+b.txt+(_prevSt[b.tag]?' <i>('+_ST[_prevSt[b.tag]]+')</i>':''); });
+  pg.innerHTML += '<div class="prio-bilan"><b>Bilan des actions du mois dernier :</b> '+_lignes.join(' &nbsp;·&nbsp; ')+'</div>';
+}
 
 // Adapter la grille selon le nombre de prios
 const _cols = MAX_PRIO <= 4 ? 2 : 3;
@@ -4972,9 +5479,24 @@ prios.sort((a,b)=>a.p-b.p||a.score-b.score).slice(0,MAX_PRIO).forEach(function(i
     +'<div class="pcard-title">'+titre+recurrent+'</div>'
     +'</div>'
     +'<div class="pcard-detail">'+detail+'</div>'
+    +(_moteur && p<=3 && tag && item.leviers ? '<div class="pcard-actions" data-tag="'+tag+'"><span>Suivi :</span>'
+      +'<button type="button" data-st="fait">✔ Fait</button><button type="button" data-st="encours">⏳ En cours</button><button type="button" data-st="reporte">⏸ Reporté</button></div>' : '')
     +'</div>';
 });
 _saveCurrentActions();
+if (_moteur) {
+  _saveA2();
+  pg.querySelectorAll('.pcard-actions').forEach(function(box){
+    const tg = box.getAttribute('data-tag');
+    function paint(){ box.querySelectorAll('button').forEach(function(b){ b.classList.toggle('on', _statuts[tg] === b.getAttribute('data-st')); }); }
+    paint();
+    box.querySelectorAll('button').forEach(function(b){ b.addEventListener('click', function(){
+      const v = b.getAttribute('data-st');
+      if (_statuts[tg] === v) delete _statuts[tg]; else _statuts[tg] = v;
+      paint(); _saveA2();
+    }); });
+  });
+}
 
 })(); // fin runWhenReady
 
